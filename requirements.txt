@@ -4,11 +4,18 @@ langchain-openai>=0.2.0
 langchain-community>=0.3.0
 langchain-core>=0.3.0
 langchain-text-splitters>=0.3.0
+langchain-chroma>=0.1.0  # Added: LangChain's specific Chroma integration
+
+# Advanced Document Parsing & Chunking (New Additions)
+unstructured[pdf]>=0.12.0
+unstructured-inference>=0.7.2
+pdf2image>=1.17.0
+pdfminer.six>=20231228
 
 # Vector store & embeddings
 chromadb>=0.5.0
 
-# Document loading
+# Basic Document loading (Kept for fallback/baseline RAG)
 pypdf>=4.0.0
 
 # RAG evaluation
@@ -21,6 +28,7 @@ openai>=1.0.0
 # Data & utilities
 pandas>=2.0.0
 numpy>=1.24.0
+tokenizers>=0.21,<0.22
 
 # Environment variables
 python-dotenv>=1.0.0

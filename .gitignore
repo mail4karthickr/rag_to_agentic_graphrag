@@ -16,3 +16,13 @@ env/
 
 # ChromaDB
 chroma_db/
+my_chroma_db/
+
+# Generated figures
+figures/
+
+# Large data files
+*.pdf
+
+# Cursor IDE
+.cursor/
