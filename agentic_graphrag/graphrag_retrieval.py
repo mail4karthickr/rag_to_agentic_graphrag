@@ -36,11 +36,37 @@ def embed_for_retrieval(text: str) -> list[float]:
     return r.data[0].embedding
 
 
+def merge_scoped_with_global_pad(
+    scoped: pd.DataFrame,
+    global_df: pd.DataFrame,
+    top_k: int,
+) -> pd.DataFrame:
+    """
+    Prefer entity-scoped rows (order preserved), then append global vector hits until ``top_k``
+    unique ``chunk_id`` values. Used when MENTIONS links are sparse so scoped search returns
+    fewer rows than ``top_k`` even though other chunks answer the question.
+    """
+    if scoped is None or scoped.empty:
+        return (
+            global_df.head(top_k)
+            if global_df is not None and not global_df.empty
+            else pd.DataFrame()
+        )
+    if global_df is None or global_df.empty:
+        return scoped.head(top_k)
+    if "chunk_id" not in scoped.columns or "chunk_id" not in global_df.columns:
+        return scoped.head(top_k)
+    seen = set(scoped["chunk_id"].astype(str).tolist())
+    extra = global_df[~global_df["chunk_id"].astype(str).isin(seen)]
+    merged = pd.concat([scoped, extra], ignore_index=True)
+    return merged.head(top_k)
+
+
 def fetch_graphrag_chunk_context(
     embedding: list[float],
     *,
     index_name: str = "chunk_embeddings",
-    top_k: int = 10,
+    top_k: int = 8,
 ) -> pd.DataFrame:
     if _gs.graph is None:
         raise RuntimeError("Call init_graphrag() before fetch_graphrag_chunk_context().")
@@ -61,18 +87,22 @@ def fetch_graphrag_chunk_context_entity_scoped(
     embedding: list[float],
     *,
     index_name: str = "chunk_embeddings",
-    top_k: int = 10,
+    top_k: int = 8,
+    candidate_k: int | None = None,
 ) -> pd.DataFrame:
     if _gs.graph is None:
         raise RuntimeError(
             "Call init_graphrag() before fetch_graphrag_chunk_context_entity_scoped()."
         )
     _gs.ensure_chunk_vector_index()
+    if candidate_k is None:
+        candidate_k = min(256, max(96, top_k * 24))
     return _gs.graph.execute_read_query(
         database=_gs.db_info["database"],
         query=_gs.retrieval_queries["retrieve_vector_chunks_entity_scoped"],
         parameters={
             "index_name": index_name,
+            "candidate_k": candidate_k,
             "top_k": top_k,
             "embedding": embedding,
             "seed_entity_id": seed_entity_id,

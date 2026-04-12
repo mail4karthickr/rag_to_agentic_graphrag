@@ -34,7 +34,14 @@ class Person(BaseModel):
     ]})
 
     person_name: str = Field(description="Full name, e.g. 'Rahul Sharma', 'Arjun Reddy'")
-    person_role: str = Field(description="Job title: CEO, CTO, VP of Engineering, Engineering Manager, Team Lead, Senior Engineer, Engineer")
+    person_role: str = Field(
+        description=(
+            "Job title **exactly as written in the handbook** for that person in this chunk (org tables, "
+            "reporting lines, bios)—e.g. 'QA Team Lead', 'Engineering Manager, QA', 'VP of Engineering', 'CTO', "
+            "'CEO'. Do **not** shorten to generic labels like 'Engineer', 'Manager', or 'QA Manager' if the text "
+            "gives a more specific title. **CTO** and **VP of Engineering** are different roles; copy the correct one."
+        )
+    )
     person_team: Optional[str] = Field(default=None, description="Team name: Executive, Backend, Frontend, Data Engineering, Platform Infrastructure, Quality Assurance, Product, Sales")
     person_reports_to: Optional[str] = Field(default=None, description="Name of direct manager")
     person_location: Optional[str] = Field(default=None, description="City: San Francisco, Bangalore")

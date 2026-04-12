@@ -231,10 +231,12 @@ retrieval_queries:
            score
     ORDER BY score DESC
 
-  # Same as above but only vector hits whose chunk MENTIONS the given domain entity id.
-  # Parameters: $index_name, $top_k, $embedding, $seed_entity_id
+  # Vector search over a larger candidate pool, then keep only chunks that MENTIONS the entity,
+  # then take the top $top_k by score. (Using only $top_k in queryNodes often returns zero rows
+  # after the MENTIONS filter when the entity-specific chunks are not in the global top-N.)
+  # Parameters: $index_name, $candidate_k, $top_k, $embedding, $seed_entity_id
   retrieve_vector_chunks_entity_scoped: |
-    CALL db.index.vector.queryNodes($index_name, $top_k, $embedding)
+    CALL db.index.vector.queryNodes($index_name, $candidate_k, $embedding)
     YIELD node AS c, score
     WHERE exists { (c)-[:MENTIONS]->(e {id: $seed_entity_id}) }
     MATCH (c)-[:PART_OF_DOCUMENT]->(d:Document)
@@ -244,3 +246,4 @@ retrieval_queries:
            c.text AS chunk_text,
            score
     ORDER BY score DESC
+    LIMIT $top_k

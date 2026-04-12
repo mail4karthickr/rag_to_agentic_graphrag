@@ -59,13 +59,17 @@ _instructor_client: Any = None
 system_prompt = """You are a knowledge engineer extracting structured data from TechCorp engineering handbook text.
 Populate the ResponseModel from techcorp_domain_schema: all entity lists and relationship lists the schema defines.
 Only extract what is explicitly stated in the chunk. Use consistent names; capture org, project, and operational relationships where the schema asks for them.
-For every relationship, include the corresponding entity records in the appropriate entity lists."""
+For every relationship, include the corresponding entity records in the appropriate entity lists.
+Whenever the text states that one person reports to another (manager, VP, CTO, etc.), emit a **reports_to** relationship with **subordinate_ref** and **manager_ref** matching the **person_name** values you output for those people so the graph has accurate **REPORTS_TO** edges for downstream queries.
+For **person_role**, copy the **full job title as written** in the text (including team or scope when given, e.g. "QA Team Lead", "Engineering Manager, QA", "VP of Engineering")—do not shorten to generic titles like "Team Lead" or "Manager" if the handbook is more specific.
+**Org / roster tables:** If the chunk uses column headers such as "Team", "Manager", "Team Lead(s)" and a **team name** appears on the same row (e.g. "Quality Assurance" with Pooja as manager and Sanjay as lead), the prose may only say generic "Team Lead" or "Engineering Manager". In that case **still** set **person_role** to the **scoped** form implied by the row: e.g. **"QA Team Lead"** or **"Engineering Manager, QA"** (use the handbook team label: Quality Assurance → QA in the title). Put the plain team name in **person_team** as usual. Do not output bare **"Team Lead"** or **"Engineering Manager"** for people defined only through such a table row."""
 
 user_prompt = """Rules:
 * Follow field descriptions on ResponseModel and nested models strictly.
 * For each relationship, also output the entity nodes it connects (same chunk).
 * Omit unknown fields (use empty lists / omit optional fields per schema defaults).
 * If nothing applies, return a ResponseModel with empty lists everywhere.
+* **Reporting table rows:** When a person's role comes from a team roster row (team name + manager / team lead columns), set **person_role** to the scoped title (e.g. QA Team Lead; Engineering Manager, QA), not the generic phrase from the introductory sentence alone.
 
 Text chunk:
 {text_chunk}"""
@@ -529,3 +533,117 @@ def link_entities_to_chunks(nodes_dict: dict[str, pd.DataFrame]) -> None:
             parallel=False,
         )
         print(res)
+
+
+def fetch_lexical_chunks_df(
+    *,
+    chunk_id: Optional[str] = None,
+    text_contains: Optional[str] = None,
+    limit: int = 1,
+) -> pd.DataFrame:
+    """
+    Load :Chunk rows from the lexical graph for targeted debugging.
+
+    Pass exactly one of ``chunk_id`` or ``text_contains`` (case-sensitive substring match).
+    """
+    if _gs.graph is None:
+        raise RuntimeError("Call init_graphrag() before fetch_lexical_chunks_df().")
+    if bool(chunk_id) == bool(text_contains):
+        raise ValueError("Pass exactly one of chunk_id= or text_contains=.")
+    if chunk_id:
+        q = "MATCH (c:Chunk {id: $chunk_id}) RETURN c.id AS id, c.text AS text"
+        return _gs.graph.execute_read_query(
+            database=_gs.db_info["database"],
+            query=q,
+            parameters={"chunk_id": chunk_id.strip()},
+        )
+    q = (
+        "MATCH (c:Chunk) WHERE c.text CONTAINS $needle "
+        "RETURN c.id AS id, c.text AS text LIMIT $limit"
+    )
+    return _gs.graph.execute_read_query(
+        database=_gs.db_info["database"],
+        query=q,
+        parameters={"needle": text_contains, "limit": int(limit)},
+    )
+
+
+async def debug_extract_entities_for_chunk(
+    *,
+    chunk_id: Optional[str] = None,
+    text_contains: Optional[str] = None,
+    limit: int = 1,
+    preview_chars: int = 1_500,
+) -> Optional[ResponseModel]:
+    """
+    Run the same Instructor extraction as bulk ingest on one lexical chunk; print preview + JSON.
+
+    Use to verify whether bad ``Person.role`` / duplicate ``reports_to`` come from the model or from
+    merging many chunks.
+    """
+    df = fetch_lexical_chunks_df(
+        chunk_id=chunk_id, text_contains=text_contains, limit=limit
+    )
+    if df.empty:
+        print("No matching Chunk found in Neo4j.")
+        return None
+    row = df.iloc[0]
+    cid, text = str(row["id"]), str(row["text"])
+    print(f"chunk_id={cid!r} | text_length={len(text)}")
+    head = text[:preview_chars] + ("…" if len(text) > preview_chars else "")
+    print(f"--- text preview ---\n{head}\n--- end preview ---\n")
+    failed: list[tuple[str, str]] = []
+    result = await extract_entities_from_text_chunk(text, cid, failed)
+    if result is None:
+        print("Extraction returned None (see errors above).")
+        return None
+    persons = [p.model_dump() for p in result.persons]
+    reports = [r.model_dump() for r in result.reports_to]
+    print(f"persons: {len(persons)} | reports_to: {len(reports)}")
+    key_names = (
+        "Sanjay Iyer",
+        "Pooja Verma",
+        "Sneha Patel",
+        "Vikram Rao",
+        "Arun Mehta",
+    )
+    print("\n-- persons (Q6-relevant names, if any) --")
+    for p in persons:
+        name = p.get("person_name") or ""
+        if any(k in name for k in key_names) or name in key_names:
+            print(pd.Series(p).to_json())
+    print("\n-- all reports_to --")
+    for r in reports:
+        print(r)
+    return result
+
+
+def run_debug_extract_entities_cli() -> None:
+    """CLI entrypoint; see ``debug_extract_one_chunk.py`` in this package."""
+    import argparse
+    import asyncio
+
+    from graphrag_setup import create_constraints_and_indexes, init_graphrag
+
+    parser = argparse.ArgumentParser(
+        description="Run entity extraction on one :Chunk from Neo4j (lexical graph)."
+    )
+    parser.add_argument("--chunk-id", default=None, help="Exact Chunk.id")
+    parser.add_argument(
+        "--contains",
+        default=None,
+        help="Substring of c.text (case-sensitive); first LIMIT match(es) use first row only",
+    )
+    parser.add_argument("--limit", type=int, default=1)
+    args = parser.parse_args()
+    if not args.chunk_id and not args.contains:
+        args.contains = "3.1 Reporting Hierarchy"
+    init_graphrag()
+    create_constraints_and_indexes()
+    asyncio.run(
+        debug_extract_entities_for_chunk(
+            chunk_id=args.chunk_id,
+            text_contains=args.contains,
+            limit=args.limit,
+        )
+    )
