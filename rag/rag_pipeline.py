@@ -1,0 +1,140 @@
+"""
+RAG tutorial: paths, OpenAI embeddings/LLM, Chroma ingest, and query_rag.
+
+Used by rag.ipynb; see pdf_parser.py for PDF chunking details.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import time
+from pathlib import Path
+from typing import Any, Dict, Optional, Tuple
+
+from dotenv import load_dotenv
+from langchain_chroma import Chroma
+from langchain_core.messages import HumanMessage
+from langchain_core.retrievers import BaseRetriever
+from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+
+from pdf_parser import parse_pdf
+
+COLLECTION_NAME = "techcorp_handbook_collection"
+DEFAULT_PDF_NAME = "techcorp_engineering_handbook.pdf"
+
+RAG_PROMPT = """Answer the question based ONLY on the following context.
+
+Rules:
+- Address every part of the question (including parts joined with "and").
+- Include concrete facts from the context when relevant: names, dates, locations, roles, versions, teams.
+- Be concise: do not add long background, unrelated sections, or extra detail the question does not ask for.
+- Do not cite sources or name the handbook document; answer in plain prose only.
+If the context does not contain enough information, say what is missing.
+
+Context:
+{context}
+
+Question: {question}
+
+Answer:"""
+
+
+def rag_project_dir() -> Path:
+    """Resolve the `rag/` folder whether the process cwd is repo root or `rag/`."""
+    cwd = Path.cwd().resolve()
+    if cwd.name == "rag":
+        return cwd
+    rag = cwd / "rag"
+    if rag.is_dir():
+        return rag
+    return cwd
+
+
+def pdf_path_in_repo_root(filename: str) -> str:
+    """Absolute path to ``filename`` in the repo root (parent of the ``rag/`` folder)."""
+    return str((rag_project_dir().parent / filename).resolve())
+
+
+def default_pdf_path() -> str:
+    return pdf_path_in_repo_root(DEFAULT_PDF_NAME)
+
+
+def default_persist_dir() -> str:
+    return str(rag_project_dir() / "my_chroma_db")
+
+
+def build_embeddings_and_llm() -> Tuple[OpenAIEmbeddings, ChatOpenAI]:
+    load_dotenv()
+    api_key = os.getenv("OPENAI_API_KEY")
+    embeddings = OpenAIEmbeddings(
+        model="text-embedding-3-large",
+        openai_api_key=api_key,
+    )
+    llm = ChatOpenAI(model="gpt-4o", temperature=0, max_tokens=1000)
+    return embeddings, llm
+
+
+def ingest_pdf_to_retriever(
+    embeddings: OpenAIEmbeddings,
+    *,
+    pdf_path: Optional[str] = None,
+    pdf_filename: Optional[str] = None,
+    persist_dir: Optional[str] = None,
+    collection_name: str = COLLECTION_NAME,
+    k: int = 5,
+    force_recreate: bool = False,
+) -> Tuple[BaseRetriever, Chroma]:
+    """
+    Parse the PDF, add chunks to Chroma, return (retriever, vector_store).
+
+    Pass either ``pdf_path`` (any absolute or cwd-relative path) or ``pdf_filename``
+    (a name under the repo root, next to ``rag/``). If neither is set, ``DEFAULT_PDF_NAME`` is used.
+
+    Set force_recreate=True to delete the persisted DB before re-ingesting
+    (e.g. after changing the PDF or embedding model).
+    """
+    load_dotenv()
+    if pdf_path is not None:
+        resolved_pdf = pdf_path
+    elif pdf_filename is not None:
+        resolved_pdf = pdf_path_in_repo_root(pdf_filename)
+    else:
+        resolved_pdf = default_pdf_path()
+    persist_dir = persist_dir or default_persist_dir()
+
+    if force_recreate and os.path.isdir(persist_dir):
+        shutil.rmtree(persist_dir)
+
+    documents = parse_pdf(resolved_pdf)
+    print(f"💾 Ingesting {len(documents)} chunks to ChromaDB...")
+
+    vector_store = Chroma(
+        collection_name=collection_name,
+        embedding_function=embeddings,
+        persist_directory=persist_dir,
+    )
+    vector_store.add_documents(documents)
+    retriever = vector_store.as_retriever(search_kwargs={"k": k})
+    n = vector_store._collection.count()
+    print(f"✅ Ingestion complete. {n} documents in collection.")
+    return retriever, vector_store
+
+
+def query_rag(
+    question: str,
+    retriever: BaseRetriever,
+    llm: ChatOpenAI,
+) -> Dict[str, Any]:
+    """Retrieve top-k chunks, build context, return answer and metadata."""
+    start = time.perf_counter()
+    docs = retriever.invoke(question)
+    context = "\n\n".join(doc.page_content for doc in docs)
+    prompt = RAG_PROMPT.format(context=context, question=question)
+    response = llm.invoke([HumanMessage(content=prompt)])
+    answer = (response.content or "").strip() or "No answer returned by model."
+    return {
+        "answer": answer,
+        "contexts": [doc.page_content for doc in docs],
+        "num_chunks": len(docs),
+        "time_ms": int((time.perf_counter() - start) * 1000),
+    }

@@ -1,0 +1,246 @@
+db_info:
+  uri: "bolt://localhost:7687"
+  user: "neo4j"
+  password: "your_password" # Update with your Neo4j password
+  database: "neo4j"
+
+initializing_queries:
+  constraints:
+    # ── Structural Constraints ──
+    unique_document: "CREATE CONSTRAINT unique_document IF NOT EXISTS FOR (d:Document) REQUIRE d.id IS UNIQUE;"
+    unique_chunk: "CREATE CONSTRAINT unique_chunk IF NOT EXISTS FOR (c:Chunk) REQUIRE c.id IS UNIQUE;"
+
+    # ── Domain Entity Constraints (From TechCorp Schema) ──
+    unique_person: "CREATE CONSTRAINT unique_person IF NOT EXISTS FOR (p:Person) REQUIRE p.id IS UNIQUE;"
+    unique_team: "CREATE CONSTRAINT unique_team IF NOT EXISTS FOR (t:Team) REQUIRE t.id IS UNIQUE;"
+    unique_project: "CREATE CONSTRAINT unique_project IF NOT EXISTS FOR (p:Project) REQUIRE p.id IS UNIQUE;"
+    unique_technology: "CREATE CONSTRAINT unique_technology IF NOT EXISTS FOR (t:Technology) REQUIRE t.id IS UNIQUE;"
+    unique_vendor: "CREATE CONSTRAINT unique_vendor IF NOT EXISTS FOR (v:Vendor) REQUIRE v.id IS UNIQUE;"
+    unique_customer: "CREATE CONSTRAINT unique_customer IF NOT EXISTS FOR (c:Customer) REQUIRE c.id IS UNIQUE;"
+    unique_incident: "CREATE CONSTRAINT unique_incident IF NOT EXISTS FOR (i:Incident) REQUIRE i.id IS UNIQUE;"
+    unique_component: "CREATE CONSTRAINT unique_component IF NOT EXISTS FOR (c:Component) REQUIRE c.id IS UNIQUE;"
+    unique_policy: "CREATE CONSTRAINT unique_policy IF NOT EXISTS FOR (p:Policy) REQUIRE p.id IS UNIQUE;"
+    unique_oncall: "CREATE CONSTRAINT unique_oncall IF NOT EXISTS FOR (o:OnCallSchedule) REQUIRE o.id IS UNIQUE;"
+    unique_funding: "CREATE CONSTRAINT unique_funding IF NOT EXISTS FOR (f:FundingEvent) REQUIRE f.id IS UNIQUE;"
+    unique_migration: "CREATE CONSTRAINT unique_migration IF NOT EXISTS FOR (m:VendorMigration) REQUIRE m.id IS UNIQUE;"
+    unique_feedback: "CREATE CONSTRAINT unique_feedback IF NOT EXISTS FOR (f:CustomerFeedback) REQUIRE f.id IS UNIQUE;"
+
+  indexes:
+    # ── Vector Index for Semantic Chunk Search ──
+    vector_index: |
+      CREATE VECTOR INDEX chunk_embeddings IF NOT EXISTS
+      FOR (c:Chunk) ON (c.embedding)
+      OPTIONS {indexConfig: {`vector.dimensions`: 768, `vector.similarity_function`: 'cosine'}};
+
+    # ── Full-Text Index for Keyword Chunk Search (Hybrid RAG) ──
+    chunk_fulltext: |
+      CREATE FULLTEXT INDEX chunk_text IF NOT EXISTS FOR (c:Chunk) ON EACH [c.text];
+
+    # ── Entity Full-Text Index for GraphRAG Entity Matching ──
+    entity_fulltext: |
+      CREATE FULLTEXT INDEX entity_names IF NOT EXISTS
+      FOR (n:Person|Team|Project|Technology|Vendor|Customer|Incident|Component)
+      ON EACH [n.id, n.name];
+
+loading_queries:
+  nodes:
+    # ── Structural Node Loading ──
+    load_document: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      MERGE (d:Document {id: row.id})
+      ON CREATE SET d.name = row.name, d.source = row.source
+
+    load_chunk: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      MERGE (c:Chunk {id: row.id})
+      ON CREATE SET c.text = row.text, c.type = row.type
+      SET c.embedding = coalesce(row.embedding, c.embedding)
+
+    load_text_element: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      MERGE (n:TextElement {id: row.id})
+      ON CREATE SET n:UnstructuredElement,
+          n.text = row.text,
+          n.type = row.type,
+          n.pageNumber = row.page_number
+
+    load_image_element: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      MERGE (n:ImageElement {id: row.id})
+      ON CREATE SET n:UnstructuredElement,
+          n.text = row.text,
+          n.type = row.type,
+          n.pageNumber = row.page_number,
+          n.imageBase64 = row.image_base64,
+          n.imageMimeType = row.image_mime_type
+
+    load_table_element: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      MERGE (n:TableElement {id: row.id})
+      ON CREATE SET n:UnstructuredElement,
+          n.text = row.text,
+          n.type = row.type,
+          n.pageNumber = row.page_number,
+          n.imageBase64 = row.image_base64,
+          n.imageMimeType = row.image_mime_type,
+          n.textAsHtml = row.text_as_html
+
+    # ── Dynamic Domain Entity Loading (APOC; optional) ──
+    # graphrag_domain.load_entity_nodes uses native MERGE Cypher instead so APOC is not required.
+    load_entities: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      CALL apoc.merge.node([row.label], {id: row.id}, row.properties, row.properties) YIELD node
+      RETURN count(*)
+
+  relationships:
+    # ── Structural Relationships ──
+    load_part_of_document: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      MATCH (c:Chunk {id: row.chunk_id}), (d:Document {id: row.document_id})
+      MERGE (c)-[:PART_OF_DOCUMENT]->(d)
+
+    load_next_chunk: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      MATCH (c1:Chunk {id: row.source_id}), (c2:Chunk {id: row.target_id})
+      MERGE (c1)-[:HAS_NEXT_CHUNK]->(c2)
+
+    load_unstructured_element_part_of_chunk: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      MATCH (u:UnstructuredElement {id: row.unstructured_element_id})
+      MATCH (c:Chunk {id: row.chunk_id})
+      MERGE (u)-[:PART_OF_CHUNK]->(c)
+
+    # ── Dynamic Domain Relationship Loading (APOC; optional) ──
+    # graphrag_domain.load_entity_relationships uses native MERGE Cypher instead so APOC is not required.
+    load_extracted_relationships: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      MATCH (source {id: row.source_id}), (target {id: row.target_id})
+      CALL apoc.merge.relationship(source, row.type, row.properties, {}, target) YIELD rel
+      RETURN count(*)
+
+    # ── Grounding Relationships (Connecting Chunks to Entities) ──
+    load_mentions: |
+      WITH $rows AS rows
+      UNWIND rows AS row
+      MATCH (c:Chunk {id: row.chunk_id}), (e {id: row.entity_id})
+      MERGE (c)-[:MENTIONS]->(e)
+
+processing_queries:
+  get_chunk_nodes_to_embed: |
+    MATCH (c:Chunk)
+    WHERE c.text IS NOT NULL
+      AND c.embedding IS NULL
+      AND size(c.text) >= $min_length
+    RETURN c.id AS id, c.text AS text
+
+  write_embeddings_by_chunk_id: |
+    UNWIND $rows AS row
+    MATCH (c:Chunk {id: row.id})
+    CALL db.create.setNodeVectorProperty(c, 'embedding', row.embedding)
+
+  get_chunk_nodes_to_extract_entities: |
+    MATCH (c:Chunk)
+    WHERE NOT EXISTS { (c)-[:MENTIONS]->() }
+      AND NOT EXISTS { (c)-[:HAS_ENTITY]->() }
+    RETURN c.id AS id, c.text AS text
+
+  # ── 1. Entity Keyword Index for Hybrid RAG ──
+  create_entity_fulltext_index: |
+    CREATE FULLTEXT INDEX entity_names IF NOT EXISTS
+    FOR (n:Person|Team|Project|Technology|Vendor|Customer|Incident|Component)
+    ON EACH [n.id, n.name];
+
+  # ── 2. Node Centrality Calculation (Agentic Routing) ──
+  calculate_node_degree: |
+    MATCH (e)
+    WHERE NOT e:Chunk AND NOT e:Document AND NOT e:UnstructuredElement
+    WITH e, count{(e)-[]-()} AS degree
+    SET e.degree = degree;
+
+  # ── 3. Graph Validation & Summary ──
+  validate_graph_loading: |
+    MATCH (n) RETURN labels(n)[0] AS NodeType, count(n) AS Count ORDER BY Count DESC;
+
+# ── Standard GraphRAG retrieval (read-only; used by 2_graphrag.ipynb query cell) ──
+# Index names are passed as parameters and must match initializing_queries.indexes
+# (chunk_embeddings, chunk_text, entity_names).
+retrieval_queries:
+  retrieve_chunks_vector: |
+    CALL db.index.vector.queryNodes($index_name, $top_k, $embedding)
+    YIELD node AS c, score
+    WHERE score >= $min_score
+    OPTIONAL MATCH (c)-[:PART_OF_DOCUMENT]->(d:Document)
+    RETURN c.id AS chunk_id, c.text AS text, score,
+           d.id AS document_id, d.name AS document_title
+    ORDER BY score DESC
+
+  retrieve_chunks_fulltext: |
+    CALL db.index.fulltext.queryNodes($index_name, $lucene_q)
+    YIELD node AS c, score
+    RETURN c.id AS chunk_id, c.text AS text, score
+    ORDER BY score DESC
+    LIMIT $limit
+
+  resolve_entities_fulltext: |
+    CALL db.index.fulltext.queryNodes($index_name, $lucene_q)
+    YIELD node AS n, score
+    WHERE NOT n:Chunk AND NOT n:Document AND NOT n:UnstructuredElement
+      AND NOT n:TextElement AND NOT n:ImageElement AND NOT n:TableElement
+    RETURN n.id AS id, score
+    ORDER BY score DESC
+    LIMIT $top_k
+
+  graph_one_hop_triples: |
+    UNWIND $ids AS eid
+    MATCH (e {id: eid})-[r]-(o)
+    WHERE NOT e:Chunk AND NOT e:Document AND NOT e:UnstructuredElement
+      AND NOT e:TextElement AND NOT e:ImageElement AND NOT e:TableElement
+      AND NOT o:Chunk AND NOT o:Document AND NOT o:UnstructuredElement
+      AND NOT o:TextElement AND NOT o:ImageElement AND NOT o:TableElement
+    RETURN DISTINCT coalesce(e.name, e.id) AS left, type(r) AS rel, coalesce(o.name, o.id) AS right
+    LIMIT $limit
+
+  retrieve_mentions_chunks: |
+    MATCH (c:Chunk)-[:MENTIONS]->(e)
+    WHERE e.id IN $ids
+    RETURN DISTINCT c.id AS chunk_id, c.text AS text
+    LIMIT $limit
+
+  # Default GraphRAG chunk path: vector search only (no HAS_NEXT_CHUNK expansion).
+  # Expansion can help when an answer spans a chunk boundary but roughly doubles context size;
+  # pair with graph_one_hop_triples / retrieve_mentions_chunks if you need more graph context.
+  # Parameters: $index_name, $top_k, $embedding
+  retrieve_graphrag_chunks: |
+    CALL db.index.vector.queryNodes($index_name, $top_k, $embedding)
+    YIELD node AS c, score
+    MATCH (c)-[:PART_OF_DOCUMENT]->(d:Document)
+    RETURN c.id AS chunk_id,
+           d.id AS document_id,
+           d.name AS document_title,
+           c.text AS chunk_text,
+           score
+    ORDER BY score DESC
+
+  # Same as above but only vector hits whose chunk MENTIONS the given domain entity id.
+  # Parameters: $index_name, $top_k, $embedding, $seed_entity_id
+  retrieve_vector_chunks_entity_scoped: |
+    CALL db.index.vector.queryNodes($index_name, $top_k, $embedding)
+    YIELD node AS c, score
+    WHERE exists { (c)-[:MENTIONS]->(e {id: $seed_entity_id}) }
+    MATCH (c)-[:PART_OF_DOCUMENT]->(d:Document)
+    RETURN c.id AS chunk_id,
+           d.id AS document_id,
+           d.name AS document_title,
+           c.text AS chunk_text,
+           score
+    ORDER BY score DESC

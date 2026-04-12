@@ -1,0 +1,92 @@
+[
+  {
+    "id": "Q1",
+    "category": "Factual",
+    "question": "When was TechCorp founded and by whom?",
+    "ground_truth": "TechCorp was founded in March 2015 by Arun Mehta in San Francisco, California. Arun was a former Principal Engineer at Google.",
+    "hops": 0,
+    "why_rag_should_work": "Answer exists in a single paragraph in Section 1.",
+    "why_rag_fails": null
+  },
+  {
+    "id": "Q2",
+    "category": "Factual",
+    "question": "What programming language and framework does the Backend team use?",
+    "ground_truth": "The Backend team uses Python 3.12 with FastAPI as the primary framework, with some legacy services still running on Flask. All services are containerized using Docker and deployed on AWS EKS.",
+    "hops": 0,
+    "why_rag_should_work": "Answer exists in a single paragraph in Section 4.1.",
+    "why_rag_fails": null
+  },
+  {
+    "id": "Q3",
+    "category": "Relationship",
+    "question": "Who does Arjun Reddy report to, and who does that person report to?",
+    "ground_truth": "Arjun Reddy (Team Lead, Backend API) reports to Rahul Sharma (Engineering Manager, Backend). Rahul reports to Sneha Patel (VP of Engineering). Sneha reports to Vikram Rao (CTO).",
+    "hops": 3,
+    "why_rag_should_work": null,
+    "why_rag_fails": "Arjun->Rahul is in Section 3 table. Rahul->Sneha is implied in org text. Sneha->Vikram is in Section 2. No single chunk has the full chain."
+  },
+  {
+    "id": "Q4",
+    "category": "Relationship",
+    "question": "Which teams and specific people are involved in Project Atlas?",
+    "ground_truth": "Project Atlas involves 4 teams: Backend (Rahul Sharma - API/analytics engine), Frontend (Priya Nair - Atlas Explorer UI), Data Engineering (Neha Gupta - Customer 360 Pipeline), and Platform (Deepak Menon - infrastructure). Amit Tiwari built the churn prediction ML model. Divya Krishnan maintains the graph sync service with Neha Gupta.",
+    "hops": 2,
+    "why_rag_should_work": null,
+    "why_rag_fails": "Team assignments in Section 5.2, individual roles (Amit's ML model, Divya's graph sync) scattered across Section 4.3 and team profiles."
+  },
+  {
+    "id": "Q5",
+    "category": "Relationship",
+    "question": "What vendor change happened in 2024 and which project was directly affected?",
+    "ground_truth": "TechCorp switched from DataFlow Corp to StreamPipe Inc for ETL tools in Q2 2024, due to 7 data quality incidents. This directly affected Project Atlas's Customer 360 Pipeline managed by Data Engineering team (Neha Gupta). The migration was led by Amit Tiwari and approved by Vikram Rao.",
+    "hops": 2,
+    "why_rag_should_work": null,
+    "why_rag_fails": "Vendor switch in Section 7, pipeline-to-Atlas connection in Section 4.3, triggering incident in Section 8.3. Three different sections."
+  },
+  {
+    "id": "Q6",
+    "category": "Multi-hop",
+    "question": "What is the full reporting chain from Sanjay Iyer to the CEO?",
+    "ground_truth": "Sanjay Iyer (QA Team Lead) reports to Pooja Verma (Engineering Manager, QA), who reports to Sneha Patel (VP of Engineering), who reports to Vikram Rao (CTO), who reports to Arun Mehta (CEO).",
+    "hops": 4,
+    "why_rag_should_work": null,
+    "why_rag_fails": "4-hop chain spread across Section 3 table, Section 2, and org hierarchy text. No chunk contains more than 1-2 links."
+  },
+  {
+    "id": "Q7",
+    "category": "Multi-hop",
+    "question": "Which customers were affected by the DataFlow Corp vendor issues, and what was the impact?",
+    "ground_truth": "HealthFirst Insurance was most affected with 3 data accuracy issues (2 during DataFlow era). INC-2024-003 caused by DataFlow's ETL bug dropped 2.3 million customer events, affecting all 45 Atlas customers. This was the final trigger for switching to StreamPipe Inc.",
+    "hops": 3,
+    "why_rag_should_work": null,
+    "why_rag_fails": "Customer impact in Section 9, incident details in Section 8.3, vendor context in Section 7, pipeline ownership in Section 4.3. Four sections to connect."
+  },
+  {
+    "id": "Q8",
+    "category": "Multi-hop",
+    "question": "What were all the people and teams involved in resolving the March 15 Atlas outage?",
+    "ground_truth": "Arjun Reddy (Backend TL) executed the migration. Divya Krishnan (Backend, on-call) investigated first. Deepak Menon (Platform Manager) found Redis cache issue. Karthik Raman (Platform TL) cleared Mumbai Redis cache. CloudServ Inc had a 4-hour SLA breach. Both Backend and Platform teams were involved.",
+    "hops": 2,
+    "why_rag_should_work": null,
+    "why_rag_fails": "Incident timeline in Section 8.1 mentions names, but their team roles and reporting context are in Section 3. RAG gets the timeline but can't fully contextualize."
+  },
+  {
+    "id": "Q9",
+    "category": "Complex",
+    "question": "What are ALL the technical problems TechCorp faced in 2024, which teams own the root causes, and what actions were taken?",
+    "ground_truth": "Four incidents: (1) March Atlas DB outage - Backend+Platform, actions: migration checks, Redis monitoring, CloudServ eval. (2) June InsightHub slow loading - Frontend N+1 query, fix by Rohan, perf test by QA. (3) August data loss - DataFlow vendor bug, switch to StreamPipe. (4) November auth vulnerability - Backend middleware, patch by Arjun, security review by Rahul. Plus RetailMax timeout and DataFlow quality issues.",
+    "hops": -1,
+    "why_rag_should_work": null,
+    "why_rag_fails": "Requires aggregating 4 incidents from Section 8, team ownership from Section 3, customer issues from Section 9, vendor context from Section 7. No retrieval strategy gets all of this in 5 chunks."
+  },
+  {
+    "id": "Q10",
+    "category": "Complex",
+    "question": "If TechCorp wants to improve Project Atlas reliability, who should be in the meeting and why?",
+    "ground_truth": "Sneha Patel (VP Eng accountability), Rahul Sharma (Backend - Atlas API, team caused INC-001), Deepak Menon (Platform - infra, Redis issue, CloudServ eval), Neha Gupta (Data Eng - Customer 360, vendor migration), Amit Tiwari (ML model, vendor migration), Karthik Raman (Redis fix, multi-region arch), Arjun Reddy (DB migration fix), Pooja Verma (QA - regression tests), Vikram Rao (CTO - budget), David Chen (VP Sales - customer context).",
+    "hops": -1,
+    "why_rag_should_work": null,
+    "why_rag_fails": "Requires reasoning over ALL sections: project ownership, incident history, team structure, vendor relationships, customer complaints. This is a synthesis question, not a retrieval question."
+  }
+]
