@@ -12,10 +12,20 @@ from pathlib import Path
 from typing import Any, Dict, Optional, Tuple
 
 from dotenv import load_dotenv
-from langchain_chroma import Chroma
 from langchain_core.messages import HumanMessage
 from langchain_core.retrievers import BaseRetriever
 from langchain_openai import ChatOpenAI, OpenAIEmbeddings
+
+try:
+    from langchain_chroma import Chroma
+
+    _VECTORSTORE_BACKEND = "chroma"
+    _VECTORSTORE_IMPORT_ERROR: Optional[Exception] = None
+except Exception as exc:  # pragma: no cover - depends on local environment
+    Chroma = None  # type: ignore[assignment]
+    _VECTORSTORE_BACKEND = "faiss"
+    _VECTORSTORE_IMPORT_ERROR = exc
+    from langchain_community.vectorstores import FAISS
 
 from pdf_parser import parse_pdf
 
@@ -83,9 +93,10 @@ def ingest_pdf_to_retriever(
     collection_name: str = COLLECTION_NAME,
     k: int = 5,
     force_recreate: bool = False,
-) -> Tuple[BaseRetriever, Chroma]:
+ ) -> Tuple[BaseRetriever, Any]:
     """
-    Parse the PDF, add chunks to Chroma, return (retriever, vector_store).
+    Parse the PDF, add chunks to the configured vector store, return
+    ``(retriever, vector_store)``.
 
     Pass either ``pdf_path`` (any absolute or cwd-relative path) or ``pdf_filename``
     (a name under the repo root, next to ``rag/``). If neither is set, ``DEFAULT_PDF_NAME`` is used.
@@ -105,17 +116,44 @@ def ingest_pdf_to_retriever(
     if force_recreate and os.path.isdir(persist_dir):
         shutil.rmtree(persist_dir)
 
-    documents = parse_pdf(resolved_pdf)
-    print(f"💾 Ingesting {len(documents)} chunks to ChromaDB...")
+    if _VECTORSTORE_BACKEND == "chroma":
+        vector_store = Chroma(
+            collection_name=collection_name,
+            embedding_function=embeddings,
+            persist_directory=persist_dir,
+        )
+        existing_count = vector_store._collection.count()
+        if existing_count > 0 and not force_recreate:
+            print(
+                "♻️ Reusing existing Chroma collection "
+                f"'{collection_name}' with {existing_count} chunks."
+            )
+            retriever = vector_store.as_retriever(search_kwargs={"k": k})
+            return retriever, vector_store
 
-    vector_store = Chroma(
-        collection_name=collection_name,
-        embedding_function=embeddings,
-        persist_directory=persist_dir,
+        documents = parse_pdf(resolved_pdf)
+        print(f"💾 Ingesting {len(documents)} chunks to ChromaDB...")
+        vector_store.add_documents(documents)
+        retriever = vector_store.as_retriever(search_kwargs={"k": k})
+        n = vector_store._collection.count()
+        print(f"✅ Ingestion complete. {n} documents in collection.")
+        return retriever, vector_store
+
+    # Generic local fallback for environments where Chroma cannot import cleanly
+    # (for example an OpenTelemetry dependency mismatch). The tutorial behavior
+    # remains the same: chunk the PDF, build a retriever, and answer questions.
+    documents = parse_pdf(resolved_pdf)
+    print(
+        "⚠️ Chroma import failed; falling back to FAISS for this run. "
+        f"Original import error: {_VECTORSTORE_IMPORT_ERROR}"
     )
-    vector_store.add_documents(documents)
+    print(
+        "💾 Ingesting "
+        f"{len(documents)} chunks to FAISS (in-memory for this run only)..."
+    )
+    vector_store = FAISS.from_documents(documents, embeddings)
     retriever = vector_store.as_retriever(search_kwargs={"k": k})
-    n = vector_store._collection.count()
+    n = int(getattr(vector_store.index, "ntotal", 0))
     print(f"✅ Ingestion complete. {n} documents in collection.")
     return retriever, vector_store
 
@@ -129,6 +167,8 @@ def query_rag(
     start = time.perf_counter()
     docs = retriever.invoke(question)
     context = "\n\n".join(doc.page_content for doc in docs)
+    if not context.strip():
+        context = "No relevant context was retrieved."
     prompt = RAG_PROMPT.format(context=context, question=question)
     response = llm.invoke([HumanMessage(content=prompt)])
     answer = (response.content or "").strip() or "No answer returned by model."

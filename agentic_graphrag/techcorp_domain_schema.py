@@ -540,6 +540,34 @@ RELATIONSHIP_MAPPING = {
     "ActionItemFrom": ("action_ref", "incident_ref", "ACTION_ITEM_FROM"),
 }
 
+RELATIONSHIP_ENDPOINT_LABELS = {
+    "ReportsTo": (["Person"], ["Person"]),
+    "ManagesTeam": (["Person"], ["Team"]),
+    "MemberOf": (["Person"], ["Team"]),
+    "WorksOnProject": (["Person", "Team"], ["Project"]),
+    "OwnsComponent": (["Person", "Team"], ["Component"]),
+    "UsesTechnology": (["Person", "Team", "Project"], ["Technology"]),
+    "ContractedWith": (["Vendor"], ["Technology", "Component", "Project"]),
+    "ReplacedVendor": (["Vendor"], ["Vendor"]),
+    "CustomerUsesProduct": (["Customer"], ["Project"]),
+    "ManagedBy": (["Customer"], ["Person"]),
+    "CausedIncident": (["Component", "Technology", "Vendor", "Project"], ["Incident"]),
+    "ResolvedIncident": (["Person"], ["Incident"]),
+    "AffectedProduct": (["Incident"], ["Project"]),
+    "AffectedCustomer": (["Incident"], ["Customer"]),
+    "EscalatedTo": (["Incident", "CustomerFeedback", "Project", "VendorMigration"], ["Person"]),
+    "FeedsInto": (["Component"], ["Component", "Project"]),
+    "InvestigatedBy": (["Incident"], ["Person"]),
+    "BuiltBy": (["Component"], ["Person"]),
+    "ApprovedBy": (["Project", "VendorMigration", "FundingEvent", "Policy"], ["Person"]),
+    "TriggeredMigration": (["Incident", "CustomerFeedback"], ["VendorMigration"]),
+    "FundedBy": (["Project", "FundingEvent"], ["Person", "Vendor"]),
+    "OnCallFor": (["Person"], ["Team"]),
+    "DependsOn": (["Component", "Project"], ["Technology", "Vendor"]),
+    "ProvidedFeedback": (["Customer"], ["CustomerFeedback"]),
+    "ActionItemFrom": (["Policy", "Project", "Component"], ["Incident"]),
+}
+
 
 if __name__ == "__main__":
     import json

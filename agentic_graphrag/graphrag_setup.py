@@ -26,15 +26,53 @@ retrieval_queries: dict[str, Any] = {}
 _chunk_vector_index_ensured: bool = False
 
 
+def _canonicalize_reporting_edges() -> None:
+    """
+    Mark one canonical ``REPORTS_TO`` edge per person using the strongest available evidence.
+
+    The graph can contain duplicate extracted manager edges; reporting-chain queries should
+    prefer the strongest manager relation rather than the longest possible path.
+    """
+    if graph is None:
+        raise RuntimeError("Call init_graphrag() before canonicalizing reporting edges.")
+    queries = [
+        """
+        MATCH ()-[r:REPORTS_TO]->()
+        SET r.canonical = false
+        """,
+        """
+        MATCH (p:Person)-[r:REPORTS_TO]->(m:Person)
+        WITH p, r, m,
+             coalesce(r.confidence, 0.0) AS conf,
+             coalesce(r.evidence_count, 0) AS ev
+        ORDER BY p.id, conf DESC, ev DESC, coalesce(m.id, m.name, '') ASC
+        WITH p, collect(r) AS rels
+        FOREACH (rel IN CASE WHEN size(rels) > 0 THEN [head(rels)] ELSE [] END |
+          SET rel.canonical = true
+        )
+        """,
+    ]
+    graph.execute_write_queries(database=db_info["database"], queries=queries)
+
+
+def canonicalize_reporting_edges() -> None:
+    """Public helper for refreshing canonical REPORTS_TO edges after relationship ingest."""
+    _canonicalize_reporting_edges()
+
+
 def agentic_graphrag_dir() -> Path:
-    """Resolve the ``agentic_graphrag/`` folder whether cwd is repo root or that folder."""
+    """Resolve the ``agentic_graphrag/`` folder independent of current working directory."""
+    module_dir = Path(__file__).resolve().parent
+    if (module_dir / "pyneoinstance_config.yaml").is_file():
+        return module_dir
+
     cwd = Path.cwd().resolve()
     if cwd.name == "agentic_graphrag":
         return cwd
     ag = cwd / "agentic_graphrag"
     if ag.is_dir():
         return ag
-    return cwd
+    return module_dir
 
 
 def default_pyneoinstance_yaml_path() -> Path:
@@ -79,27 +117,31 @@ def init_graphrag(*, yaml_path: Optional[str | Path] = None) -> None:
         db_info.get("user", os.getenv("NEO4J_USER", "neo4j")),
         db_info.get("password", os.getenv("NEO4J_PASSWORD", "password")),
     )
+    _canonicalize_reporting_edges()
 
 
 def create_constraints_and_indexes() -> None:
     """Create constraints and indexes from YAML ``initializing_queries``."""
     if graph is None:
         raise RuntimeError("Call init_graphrag() before create_constraints_and_indexes().")
-    try:
-        if constraints and len(constraints) > 0:
+    if constraints and len(constraints) > 0:
+        try:
             graph.execute_write_queries(
                 database=db_info["database"], queries=list(constraints.values())
             )
-    except Exception as e:
-        print(e)
+        except Exception as e:
+            raise RuntimeError(f"Failed to create Neo4j constraints: {e}") from e
 
-    try:
-        if indexes and len(indexes) > 0:
+    if indexes and len(indexes) > 0:
+        try:
             graph.execute_write_queries(
                 database=db_info["database"], queries=list(indexes.values())
             )
-    except Exception as e:
-        print(f"WARNING: index creation failed (vector / fulltext queries may break): {e}")
+        except Exception as e:
+            raise RuntimeError(
+                "Failed to create Neo4j indexes required for GraphRAG retrieval: "
+                f"{e}"
+            ) from e
 
 
 def ensure_chunk_vector_index() -> None:

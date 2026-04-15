@@ -6,6 +6,7 @@ Requires ``graphrag_setup.init_graphrag()`` first.
 from __future__ import annotations
 
 import asyncio
+from collections import Counter
 from math import ceil
 from typing import Any, Optional, get_args
 
@@ -18,17 +19,85 @@ from instructor.exceptions import (
 from openai import AsyncOpenAI
 from pydantic import ValidationError
 
-import graphrag_setup as _gs
-from graphrag_lexical import get_partition
-from techcorp_domain_schema import (
-    ENTITY_FIELD_MAPPING,
-    RELATIONSHIP_MAPPING,
-    ResponseModel,
-)
+try:
+    from . import graphrag_setup as _gs
+    from .graphrag_lexical import get_partition
+    from .techcorp_domain_schema import (
+        ENTITY_FIELD_MAPPING,
+        RELATIONSHIP_ENDPOINT_LABELS,
+        RELATIONSHIP_MAPPING,
+        ResponseModel,
+    )
+except ImportError:  # pragma: no cover - allows running as a top-level script/module
+    import graphrag_setup as _gs
+    from graphrag_lexical import get_partition
+    from techcorp_domain_schema import (
+        ENTITY_FIELD_MAPPING,
+        RELATIONSHIP_ENDPOINT_LABELS,
+        RELATIONSHIP_MAPPING,
+        ResponseModel,
+    )
 
 # Labels and rel types allowed in generated Cypher (no APOC; avoids injection).
 _ALLOWED_ENTITY_LABELS = frozenset(ENTITY_FIELD_MAPPING.keys())
 _ALLOWED_REL_TYPES = frozenset(t[2] for t in RELATIONSHIP_MAPPING.values())
+
+
+def _clean_scalar(value: Any) -> Any:
+    if isinstance(value, str):
+        v = value.strip()
+        return v if v else None
+    return value
+
+
+def _pick_consensus(values: list[Any]) -> Any:
+    cleaned = [_clean_scalar(v) for v in values]
+    cleaned = [v for v in cleaned if v is not None]
+    if not cleaned:
+        return None
+    first = cleaned[0]
+    if all(isinstance(v, str) for v in cleaned):
+        counts = Counter(cleaned)
+        return max(counts.keys(), key=lambda v: (counts[v], len(v)))
+    if all(isinstance(v, (int, float)) for v in cleaned):
+        counts = Counter(cleaned)
+        return max(counts.keys(), key=lambda v: (counts[v], v))
+    # Fallback for mixed types: prefer most common, preserve original object.
+    key_counts = Counter(str(v) for v in cleaned)
+    winner_key = max(key_counts.keys(), key=lambda k: (key_counts[k], len(k)))
+    for v in cleaned:
+        if str(v) == winner_key:
+            return v
+    return first
+
+
+def _aggregate_rows_for_entity(
+    rows: list[dict[str, Any]],
+    *,
+    neo4j_label: str,  # kept for API stability and future hooks
+) -> list[dict[str, Any]]:
+    _ = neo4j_label
+    if not rows:
+        return rows
+    grouped: dict[str, list[dict[str, Any]]] = {}
+    for row in rows:
+        grouped.setdefault(row["id"], []).append(row["properties"])
+
+    merged_rows: list[dict[str, Any]] = []
+    for entity_id, props_list in grouped.items():
+        by_key: dict[str, list[Any]] = {}
+        for props in props_list:
+            for key, value in props.items():
+                by_key.setdefault(key, []).append(value)
+
+        merged: dict[str, Any] = {}
+        for key, vals in by_key.items():
+            merged_val = _pick_consensus(vals)
+            if merged_val is not None:
+                merged[key] = merged_val
+
+        merged_rows.append({"label": neo4j_label, "id": entity_id, "properties": merged})
+    return merged_rows
 
 
 def _cypher_merge_entity_batch(neo4j_label: str) -> str:
@@ -48,6 +117,8 @@ def _cypher_merge_relationship_batch(neo_rel_type: str) -> str:
     return (
         "UNWIND $rows AS row\n"
         "MATCH (source {id: row.source_id}), (target {id: row.target_id})\n"
+        "WHERE any(lbl IN row.source_labels WHERE lbl IN labels(source))\n"
+        "  AND any(lbl IN row.target_labels WHERE lbl IN labels(target))\n"
         f"MERGE (source)-[r:`{neo_rel_type}`]->(target)\n"
         "SET r += row.properties\n"
         "RETURN count(*) AS merged"
@@ -337,16 +408,41 @@ def prepare_entities_for_ingestion_from_response_models(
     records_rel_dict = {lbl: [] for lbl in ENTITY_RELS}
 
     for chunk_id, response_model in response_models:
+        chunk_entity_labels: dict[str, set[str]] = {}
         for label in ENTITY_LABELS:
+            finfo = ResponseModel.model_fields.get(label)
+            cls = get_args(finfo.annotation)[0] if finfo is not None else None
+            class_name = cls.__name__ if cls is not None else None
             to_add = [x.model_dump() for x in getattr(response_model, label)]
             for x in to_add:
                 x.update({"chunk_id": chunk_id})
+                if cls is not None:
+                    entity_id_field = _get_entity_id_field(cls)
+                    entity_id = x.get(entity_id_field)
+                    if entity_id:
+                        chunk_entity_labels.setdefault(str(entity_id), set()).add(class_name)
             records_node_dict[label].extend(to_add)
 
         for rel in ENTITY_RELS:
+            finfo = ResponseModel.model_fields.get(rel)
+            cls = get_args(finfo.annotation)[0] if finfo is not None else None
+            class_name = cls.__name__ if cls is not None else None
+            rel_entry = RELATIONSHIP_MAPPING.get(class_name or "")
             to_add = [x.model_dump() for x in getattr(response_model, rel)]
             for x in to_add:
                 x.update({"chunk_id": chunk_id})
+                if rel_entry:
+                    source_field, target_field, _ = rel_entry
+                    source_id = x.get(source_field)
+                    target_id = x.get(target_field)
+                    if source_id:
+                        x["source_labels"] = sorted(
+                            chunk_entity_labels.get(str(source_id), set())
+                        )
+                    if target_id:
+                        x["target_labels"] = sorted(
+                            chunk_entity_labels.get(str(target_id), set())
+                        )
             records_rel_dict[rel].extend(to_add)
 
     for key, value in records_node_dict.items():
@@ -392,7 +488,11 @@ def load_entity_nodes(nodes_dict: dict[str, pd.DataFrame]) -> None:
 
         rows = []
         for _, row in df.iterrows():
-            row_dict = {k: v for k, v in row.to_dict().items() if v is not None}
+            row_dict = {
+                k: _clean_scalar(v)
+                for k, v in row.to_dict().items()
+                if _clean_scalar(v) is not None
+            }
             row_dict.pop("chunk_id", None)
             entity_id = row_dict.get(id_field)
             if not entity_id:
@@ -400,6 +500,10 @@ def load_entity_nodes(nodes_dict: dict[str, pd.DataFrame]) -> None:
             properties = {
                 (field_map[k] if k in field_map else k): v for k, v in row_dict.items()
             }
+            # Canonical key for dedup (lowercased name/id when available)
+            key_source = properties.get("name") or properties.get("id") or entity_id
+            if isinstance(key_source, str):
+                properties["canonical_key"] = key_source.strip().lower()
             rows.append(
                 {
                     "label": neo4j_label,
@@ -412,6 +516,7 @@ def load_entity_nodes(nodes_dict: dict[str, pd.DataFrame]) -> None:
             print(f"Skipping {field_name}: no valid id values in column '{id_field}'")
             continue
 
+        rows = _aggregate_rows_for_entity(rows, neo4j_label=neo4j_label)
         rows_df = pd.DataFrame(rows)
         print(f"Loading {len(rows_df)} {neo4j_label} nodes...")
         # Native Cypher (no apoc.merge.node); works without the APOC plugin.
@@ -447,23 +552,75 @@ def load_entity_relationships(rels_dict: dict[str, pd.DataFrame]) -> None:
         if not rel_entry:
             print(f"Skipping {field_name}: no RELATIONSHIP_MAPPING entry for '{class_name}'")
             continue
+        endpoint_labels = RELATIONSHIP_ENDPOINT_LABELS.get(class_name)
+        if not endpoint_labels:
+            print(f"Skipping {field_name}: no RELATIONSHIP_ENDPOINT_LABELS entry for '{class_name}'")
+            continue
 
         source_field, target_field, neo_rel_type = rel_entry
+        source_labels, target_labels = endpoint_labels
 
-        rows = []
+        # Aggregate duplicate edge extractions across chunks instead of using first-write-wins.
+        edge_values: dict[tuple[str, str, str], dict[str, list[Any]]] = {}
+        edge_conf_sums: dict[tuple[str, str, str], float] = {}
+        edge_counts: dict[tuple[str, str, str], int] = {}
+        edge_chunk_ids: dict[tuple[str, str, str], set[str]] = {}
         for _, row in df.iterrows():
-            row_dict = {k: v for k, v in row.to_dict().items() if v is not None}
-            row_dict.pop("chunk_id", None)
+            row_dict = {
+                k: _clean_scalar(v)
+                for k, v in row.to_dict().items()
+                if _clean_scalar(v) is not None
+            }
+            chunk_id = row_dict.pop("chunk_id", None)
+            row_source_labels = row_dict.pop("source_labels", None)
+            row_target_labels = row_dict.pop("target_labels", None)
             source_id = row_dict.pop(source_field, None)
             target_id = row_dict.pop(target_field, None)
             if not source_id or not target_id:
                 continue
+            source_id_s = str(source_id)
+            target_id_s = str(target_id)
+            edge_key = (source_id_s, target_id_s, neo_rel_type)
+            if chunk_id:
+                edge_chunk_ids.setdefault(edge_key, set()).add(str(chunk_id))
+            conf_raw = row_dict.pop("confidence", 1.0)
+            try:
+                conf_val = float(conf_raw) if conf_raw is not None else 1.0
+            except (TypeError, ValueError):
+                conf_val = 1.0
+            edge_conf_sums[edge_key] = edge_conf_sums.get(edge_key, 0.0) + conf_val
+            edge_counts[edge_key] = edge_counts.get(edge_key, 0) + 1
+            bucket = edge_values.setdefault(edge_key, {})
+            for key, value in row_dict.items():
+                bucket.setdefault(key, []).append(value)
+
+        rows = []
+        for edge_key, values_by_prop in edge_values.items():
+            source_id_s, target_id_s, rel_t = edge_key
+            props: dict[str, Any] = {}
+            for pkey, pvals in values_by_prop.items():
+                pval = _pick_consensus(pvals)
+                if pval is not None:
+                    props[pkey] = pval
+            cnt = edge_counts.get(edge_key, 1)
+            conf_avg = edge_conf_sums.get(edge_key, float(cnt)) / max(1, cnt)
+            props["confidence"] = round(conf_avg, 4)
+            props["evidence_count"] = cnt
+            props["evidence_chunk_ids"] = sorted(edge_chunk_ids.get(edge_key, set()))
             rows.append(
                 {
-                    "source_id": str(source_id),
-                    "target_id": str(target_id),
-                    "type": neo_rel_type,
-                    "properties": row_dict,
+                    "source_id": source_id_s,
+                    "target_id": target_id_s,
+                    "source_labels": (
+                        sorted(set(source_labels) & set(row_source_labels))
+                        or source_labels
+                    ) if isinstance(row_source_labels, list) and row_source_labels else source_labels,
+                    "target_labels": (
+                        sorted(set(target_labels) & set(row_target_labels))
+                        or target_labels
+                    ) if isinstance(row_target_labels, list) and row_target_labels else target_labels,
+                    "type": rel_t,
+                    "properties": props,
                 }
             )
 
@@ -515,8 +672,9 @@ def link_entities_to_chunks(nodes_dict: dict[str, pd.DataFrame]) -> None:
             .assign(
                 chunk_id=lambda d: d["chunk_id"].astype(str),
                 entity_id=lambda d: d["entity_id"].astype(str),
+                entity_label=class_name,
             )
-            .drop_duplicates(subset=["chunk_id", "entity_id"], keep="first")
+            .drop_duplicates(subset=["chunk_id", "entity_id", "entity_label"], keep="first")
             .reset_index(drop=True)
         )
 
@@ -533,6 +691,8 @@ def link_entities_to_chunks(nodes_dict: dict[str, pd.DataFrame]) -> None:
             parallel=False,
         )
         print(res)
+
+    _gs.canonicalize_reporting_edges()
 
 
 def fetch_lexical_chunks_df(
@@ -600,18 +760,9 @@ async def debug_extract_entities_for_chunk(
     persons = [p.model_dump() for p in result.persons]
     reports = [r.model_dump() for r in result.reports_to]
     print(f"persons: {len(persons)} | reports_to: {len(reports)}")
-    key_names = (
-        "Sanjay Iyer",
-        "Pooja Verma",
-        "Sneha Patel",
-        "Vikram Rao",
-        "Arun Mehta",
-    )
-    print("\n-- persons (Q6-relevant names, if any) --")
-    for p in persons:
-        name = p.get("person_name") or ""
-        if any(k in name for k in key_names) or name in key_names:
-            print(pd.Series(p).to_json())
+    print("\n-- sample persons (up to 10) --")
+    for p in persons[:10]:
+        print(pd.Series(p).to_json())
     print("\n-- all reports_to --")
     for r in reports:
         print(r)

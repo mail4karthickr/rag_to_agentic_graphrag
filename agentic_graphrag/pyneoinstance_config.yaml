@@ -133,6 +133,7 @@ loading_queries:
       WITH $rows AS rows
       UNWIND rows AS row
       MATCH (c:Chunk {id: row.chunk_id}), (e {id: row.entity_id})
+      WHERE row.entity_label IN labels(e)
       MERGE (c)-[:MENTIONS]->(e)
 
 processing_queries:
@@ -151,7 +152,6 @@ processing_queries:
   get_chunk_nodes_to_extract_entities: |
     MATCH (c:Chunk)
     WHERE NOT EXISTS { (c)-[:MENTIONS]->() }
-      AND NOT EXISTS { (c)-[:HAS_ENTITY]->() }
     RETURN c.id AS id, c.text AS text
 
   # ── 1. Entity Keyword Index for Hybrid RAG ──
@@ -204,9 +204,9 @@ retrieval_queries:
     UNWIND $ids AS eid
     MATCH (e {id: eid})-[r]-(o)
     WHERE NOT e:Chunk AND NOT e:Document AND NOT e:UnstructuredElement
-      AND NOT e:TextElement AND NOT e:ImageElement AND NOT e:TableElement
+      AND NOT e:TextElement AND NOT e:TableElement
       AND NOT o:Chunk AND NOT o:Document AND NOT o:UnstructuredElement
-      AND NOT o:TextElement AND NOT o:ImageElement AND NOT o:TableElement
+      AND NOT o:TextElement AND NOT o:TableElement
     RETURN DISTINCT coalesce(e.name, e.id) AS left, type(r) AS rel, coalesce(o.name, o.id) AS right
     LIMIT $limit
 

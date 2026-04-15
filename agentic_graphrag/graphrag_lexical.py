@@ -5,8 +5,10 @@ Requires ``graphrag_setup.init_graphrag()`` first.
 from __future__ import annotations
 
 import hashlib
-from pathlib import Path
+import os
 from math import ceil
+from pathlib import Path
+import sys
 from typing import Any
 
 import pandas as pd
@@ -14,7 +16,10 @@ from pydantic import BaseModel, Field
 from unstructured.documents.elements import CompositeElement
 from unstructured.partition.pdf import partition_pdf
 
-import graphrag_setup as _gs
+try:
+    from . import graphrag_setup as _gs
+except ImportError:  # pragma: no cover - allows running as a top-level script/module
+    import graphrag_setup as _gs
 
 
 # ------------
@@ -147,6 +152,11 @@ def pdf_article_path(file_name: str) -> str:
     )
 
 
+def _document_id_from_pdf(pdf_path: str) -> str:
+    """Hash PDF bytes so document ids change when the handbook content changes."""
+    return hashlib.sha256(Path(pdf_path).read_bytes()).hexdigest()
+
+
 def print_partitioned_doc(partitioned_doc) -> None:
     print(f"Total elements: {len(partitioned_doc)}")
     print(f"Element types found: {set(type(el).__name__ for el in partitioned_doc)}\n")
@@ -180,11 +190,23 @@ def create_chunk_has_next_chunk_relationship_dataframe(
 
 
 def extract_document_title(text_elements_dataframe: pd.DataFrame) -> str:
+    if text_elements_dataframe is None or getattr(text_elements_dataframe, "empty", False):
+        return "unknown title"
     try:
-        return text_elements_dataframe[text_elements_dataframe["type"] == "Title"].iloc[0]["text"]
+        title_rows = text_elements_dataframe[text_elements_dataframe["type"] == "Title"]
+        if not title_rows.empty:
+            return str(title_rows.iloc[0]["text"]).strip()
+        first_text = (
+            text_elements_dataframe["text"]
+            .dropna()
+            .astype(str)
+            .map(str.strip)
+        )
+        if not first_text.empty:
+            return first_text.iloc[0][:200]
     except Exception as e:
         print(f"Unable to extract document title: {e}")
-        return "unknown title"
+    return "unknown title"
 
 
 def parse_node_and_relationship_from_composite_element(
@@ -204,7 +226,18 @@ def parse_node_and_relationship_from_composite_element(
     table_elements: list[TableElement] = []
     unstructured_element_part_of_chunk: list[UnstructuredElementPartOfChunk] = []
 
-    for element in composite_element.metadata.orig_elements:
+    raw_orig_elements = getattr(composite_element.metadata, "orig_elements", None)
+    # Some parser strategies / library versions do not populate ``orig_elements``.
+    # Fall back to treating the composite element itself as one lexical text unit so
+    # the notebook and ingestion pipeline still produce a valid lexical graph.
+    orig_elements = list(raw_orig_elements or [composite_element])
+
+    for element in orig_elements:
+        element_metadata = getattr(element, "metadata", None)
+        page_number = getattr(element_metadata, "page_number", None)
+        image_base64 = getattr(element_metadata, "image_base64", None)
+        image_mime_type = getattr(element_metadata, "image_mime_type", None)
+        text_as_html = getattr(element_metadata, "text_as_html", None)
         match element.category:
             case "NarrativeText":
                 text_elements.append(
@@ -212,7 +245,7 @@ def parse_node_and_relationship_from_composite_element(
                         id=element.id,
                         text=element.text,
                         type=element.category,
-                        page_number=element.metadata.page_number,
+                        page_number=page_number,
                     )
                 )
             case "Image":
@@ -221,9 +254,9 @@ def parse_node_and_relationship_from_composite_element(
                         id=element.id,
                         text=element.text,
                         type=element.category,
-                        page_number=element.metadata.page_number,
-                        image_base64=element.metadata.image_base64,
-                        image_mime_type=element.metadata.image_mime_type,
+                        page_number=page_number,
+                        image_base64=image_base64,
+                        image_mime_type=image_mime_type,
                     )
                 )
             case "Table":
@@ -232,10 +265,10 @@ def parse_node_and_relationship_from_composite_element(
                         id=element.id,
                         text=element.text,
                         type=element.category,
-                        page_number=element.metadata.page_number,
-                        image_base64=element.metadata.image_base64,
-                        image_mime_type=element.metadata.image_mime_type,
-                        text_as_html=element.metadata.text_as_html,
+                        page_number=page_number,
+                        image_base64=image_base64,
+                        image_mime_type=image_mime_type,
+                        text_as_html=text_as_html,
                     )
                 )
             case _:
@@ -245,7 +278,7 @@ def parse_node_and_relationship_from_composite_element(
                             id=element.id,
                             text=element.text,
                             type=element.category,
-                            page_number=element.metadata.page_number,
+                            page_number=page_number,
                         )
                     )
                 except Exception as e:
@@ -314,7 +347,7 @@ def parse_nodes_and_relationships_from_composite_elements(
 
     document_title = extract_document_title(data["nodes"]["text_element"])
     data["nodes"]["document"] = pd.DataFrame(
-        [Document(id=parent_doc_id, name=document_title, source="pubmed").model_dump()]
+        [Document(id=parent_doc_id, name=document_title, source="techcorp_handbook_pdf").model_dump()]
     )
 
     data["relationships"]["chunk_part_of_document"] = pd.DataFrame(
@@ -331,20 +364,41 @@ def parse_nodes_and_relationships_from_composite_elements(
 
 
 def process_pdf_article(file_name: str) -> dict[str, dict[str, pd.DataFrame]]:
-    doc_id = hashlib.sha256(file_name.encode()).hexdigest()
     pdf_path = pdf_article_path(file_name)
-
-    partitioned_doc = partition_pdf(
-        pdf_path,
-        strategy="hi_res",
-        extract_images_in_pdf=True,
-        extract_image_block_types=["Image", "Table"],
-        extract_image_block_to_payload=True,
-        chunking_strategy="by_title",
-        combine_text_under_n_chars=200,
-        max_characters=1000,
-        multipage_sections=True,
-    )
+    doc_id = _document_id_from_pdf(pdf_path)
+    strategy = (os.getenv("GRAPHRAG_PDF_STRATEGY") or "auto").strip().lower()
+    base_kwargs = {
+        "chunking_strategy": "by_title",
+        "combine_text_under_n_chars": 200,
+        "max_characters": 1000,
+        "multipage_sections": True,
+    }
+    if strategy not in {"auto", "hi_res", "fast"}:
+        raise ValueError(
+            "GRAPHRAG_PDF_STRATEGY must be one of 'auto', 'hi_res', or 'fast'."
+        )
+    if strategy in {"auto", "hi_res"}:
+        try:
+            partitioned_doc = partition_pdf(
+                pdf_path,
+                strategy="hi_res",
+                infer_table_structure=True,
+                extract_images_in_pdf=True,
+                extract_image_block_types=["Image", "Table"],
+                extract_image_block_to_payload=True,
+                **base_kwargs,
+            )
+        except TypeError as exc:
+            msg = str(exc)
+            if "ocr_languages" not in msg and "unexpected keyword argument" not in msg:
+                raise
+            print(
+                "partition_pdf hi_res is incompatible with the local unstructured inference stack; "
+                "retrying with strategy='fast'."
+            )
+            partitioned_doc = partition_pdf(pdf_path, strategy="fast", **base_kwargs)
+    else:
+        partitioned_doc = partition_pdf(pdf_path, strategy="fast", **base_kwargs)
     return parse_nodes_and_relationships_from_composite_elements(partitioned_doc, doc_id)
 
 
@@ -361,6 +415,22 @@ _LEXICAL_NODE_QUERY_KEYS = {
     "image_element": "load_image_element",
     "table_element": "load_table_element",
 }
+
+
+def _supports_parallel_ingest() -> bool:
+    """
+    Multiprocessing-backed ingest is unreliable in notebooks / stdin-driven runs
+    because worker processes cannot re-import ``__main__`` from a real file.
+    """
+    if (os.getenv("GRAPHRAG_PARALLEL_INGEST") or "").strip().lower() not in {
+        "1",
+        "true",
+        "yes",
+        "on",
+    }:
+        return False
+    main_mod = sys.modules.get("__main__")
+    return bool(getattr(main_mod, "__file__", None))
 
 
 def load_lexical_nodes(
@@ -402,13 +472,14 @@ def load_lexical_nodes(
                 f"Skipping {logical}: no YAML query (expected key {key!r} in loading_queries.nodes)"
             )
             continue
+        use_parallel = _supports_parallel_ingest()
         res = _gs.graph.execute_write_query_with_data(
             database=_gs.db_info["database"],
             data=data,
             query=_gs.node_load_queries[key],
             partitions=get_partition(data, batch_size=500),
-            parallel=True,
-            workers=2,
+            parallel=use_parallel,
+            workers=2 if use_parallel else 1,
         )
         print(res)
 

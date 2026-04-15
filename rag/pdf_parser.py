@@ -44,12 +44,12 @@ def _unstructured_figures_under_rag():
 
 def _cache_path(pdf_path: str) -> str:
     """Return the cache file path for a given PDF."""
-    abs_path = os.path.abspath(pdf_path)
-    pdf_hash = hashlib.md5(abs_path.encode()).hexdigest()[:8]
-    pdf_name = os.path.splitext(os.path.basename(pdf_path))[0]
-    cache_dir = os.path.join(os.path.dirname(abs_path), ".cache")
-    os.makedirs(cache_dir, exist_ok=True)
-    return os.path.join(cache_dir, f"{pdf_name}_{pdf_hash}.pkl")
+    abs_path = Path(pdf_path).resolve()
+    pdf_hash = hashlib.sha256(abs_path.read_bytes()).hexdigest()[:12]
+    pdf_name = abs_path.stem
+    cache_dir = abs_path.parent / ".cache"
+    cache_dir.mkdir(exist_ok=True)
+    return str(cache_dir / f"{pdf_name}_{pdf_hash}.pkl")
 
 
 def parse_pdf(pdf_path: str, use_cache: bool = True) -> List[Document]:
@@ -72,13 +72,35 @@ def parse_pdf(pdf_path: str, use_cache: bool = True) -> List[Document]:
 
     print(f"🚀 STARTING PARSING: {pdf_path}")
 
+    strategy = (os.getenv("RAG_PDF_STRATEGY") or "auto").strip().lower()
+    if strategy not in {"auto", "hi_res", "fast"}:
+        raise ValueError("RAG_PDF_STRATEGY must be one of 'auto', 'hi_res', or 'fast'.")
+
     with _unstructured_figures_under_rag():
-        elements = partition_pdf(
-            filename=pdf_path,
-            strategy="hi_res",
-            infer_table_structure=True,
-            extract_image_block_types=["Image", "Table"],
-        )
+        if strategy in {"auto", "hi_res"}:
+            try:
+                elements = partition_pdf(
+                    filename=pdf_path,
+                    strategy="hi_res",
+                    infer_table_structure=True,
+                    extract_image_block_types=["Image", "Table"],
+                )
+            except Exception as exc:
+                if strategy == "hi_res":
+                    raise
+                print(
+                    "⚠️ hi_res PDF parsing failed; retrying with strategy='fast'. "
+                    f"Original error: {exc}"
+                )
+                elements = partition_pdf(
+                    filename=pdf_path,
+                    strategy="fast",
+                )
+        else:
+            elements = partition_pdf(
+                filename=pdf_path,
+                strategy="fast",
+            )
 
     raw_chunks = chunk_by_title(
         elements,
