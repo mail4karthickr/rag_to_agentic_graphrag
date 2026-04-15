@@ -1,6 +1,7 @@
 # RAG pipeline & LangChain
 langchain>=0.3.0
 langchain-openai>=0.2.0
+langchain-anthropic>=0.3.0
 langchain-community>=0.3.0
 langchain-core>=0.3.0
 langchain-text-splitters>=0.3.0
@@ -13,12 +14,6 @@ langgraph-prebuilt==0.1.4
 
 # Vector store & embeddings
 chromadb>=0.5.0
-
-# RAG evaluation
-ragas>=0.1.0
-datasets>=2.18.0
-
-
 
 # Environment variables
 python-dotenv>=1.0.0
